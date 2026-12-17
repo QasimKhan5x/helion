@@ -19,6 +19,11 @@ and 8 respectively.
 The clamped NVFP4 G8 W13 has a 128-token-per-rank binding.
 The BF16 clamped SwiGLU training projection also has a binding for a
 compact gather table with one pointer per received row.
+At 12,288 tokens per rank, BF16 inference uses the compact table and
+takes its unused save offset from the first expert offset. A full search
+with peer addresses selected three companion warps and a panel of 16
+column tiles on ordinary SwiGLU. The same schedule also won on clamped
+SwiGLU, which was held out of the search.
 For inference, GB300 measurements selected five stages for canonical
 MXFP8 W13 at 128 tokens per rank and for peer W2 at 8 tokens per rank.
 For BF16 inference at 8 and 128 tokens per rank, streaming the W13 weights
