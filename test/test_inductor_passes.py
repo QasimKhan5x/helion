@@ -11,7 +11,9 @@ import subprocess
 import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from typing import Any
 import unittest
+from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
@@ -30,10 +32,13 @@ from torch._inductor.custom_graph_pass import CustomGraphModulePass
 from torch._inductor.custom_graph_pass import CustomGraphPass
 from torch._inductor.custom_graph_pass import get_custom_graph_passes
 from torch._inductor.decomposition import select_decomp_table
+from torch._inductor.dependencies import MemoryDep
+from torch._inductor.dependencies import StarDep
 from torch._inductor.fx_passes import post_grad as inductor_post_grad
 from torch._inductor.graph import GraphLowering
 from torch._inductor.lowering import lowerings
 from torch._inductor.lowering import make_pointwise
+from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.utils import fresh_cache
 from torch._inductor.virtualized import V
 from torch._inductor.virtualized import ops as inductor_ops
@@ -41,6 +46,8 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import DimDynamic
 import torch.nn.functional as F
 from torch.utils import _pytree as pytree
+from torch.utils._sympy.functions import FloorDiv
+from torch.utils._sympy.functions import ModularIndexing
 
 from helion._compat import requires_torch_version
 from helion._compiler import backend_registry
@@ -70,6 +77,7 @@ import helion.inductor
 from helion.inductor import config as helion_config
 from helion.inductor import tuner
 from helion.inductor.choices import HelionChoices
+from helion.inductor.choices import cute_unrealized_matmul_prologue
 from helion.inductor.choices import gradient_sum_of_normalize
 from helion.inductor.choices import gradient_sums_stay_whole
 from helion.inductor.choices import memory_order
@@ -82,6 +90,7 @@ from helion.inductor.choices import sums_16bit_reads
 from helion.inductor.codegen.kernel import partials_sum_source
 from helion.inductor.codegen.scheduling import HelionScheduling
 from helion.inductor.codegen.scheduling import Unsupported
+from helion.inductor.codegen.scheduling import has_non_affine_store
 from helion.inductor.fx_passes import post_grad
 from helion.inductor.fx_passes.cat_reductions import pointwise
 from helion.inductor.fx_passes.cat_reductions import split_cat_reductions
@@ -3505,6 +3514,96 @@ class TestBatchNormBackwardStaysWhole(TestCase):
         (source,) = helion_sources(with_sibling, *args)
         self.assertEqual(source.count("for tile_r in hl.tile(32768):"), 2)
         self.assertEqual(source.count("torch.sum("), 3)
+
+
+class TestCuteMatmulPrologueAndStoreGuards(TestCase):
+    def test_cute_prologue_realization_rules(self) -> None:
+        def _box(
+            used_ops: set[str], reads: set[str], num_ops: int, *, view: bool = False
+        ) -> tuple[ir.TensorBox, ir.StorageBox]:
+            pw = MagicMock(spec=ir.Pointwise)
+            pw.get_read_names.return_value = reads
+            pw.inner_fn_opcount.return_value = SimpleNamespace(
+                used_ops=used_ops, num_ops=num_ops
+            )
+            sb = MagicMock(spec=ir.StorageBox)
+            sb.data = pw
+            inner: Any = sb
+            if view:
+                v = MagicMock(spec=ir.View)
+                v.data = sb
+                inner = v
+            tb = MagicMock(spec=ir.TensorBox)
+            tb.data = inner
+            return tb, sb
+
+        # View-wrapped plain add realizes via the view rule alone.
+        tb_view_add, sb_view_add = _box({"add"}, {"a", "b"}, 1, view=True)
+        self.assertIs(cute_unrealized_matmul_prologue(tb_view_add), sb_view_add)
+
+        # Unwrapped masked pad realizes via the op-set rule (replaces is_pad()).
+        tb_pad, sb_pad = _box({"masked"}, {"a"}, 2)
+        self.assertIs(cute_unrealized_matmul_prologue(tb_pad), sb_pad)
+
+        # Unwrapped multi-read multi-op realizes via the multi-op rule.
+        tb_multi, sb_multi = _box({"add", "mul"}, {"a", "b"}, 3)
+        self.assertIs(cute_unrealized_matmul_prologue(tb_multi), sb_multi)
+
+        # Zero-read constant and single-op unwrapped add stay inlined.
+        tb_const, _ = _box({"constant"}, set(), 1)
+        self.assertIsNone(cute_unrealized_matmul_prologue(tb_const))
+        tb_add, _ = _box({"add"}, {"a", "b"}, 1)
+        self.assertIsNone(cute_unrealized_matmul_prologue(tb_add))
+
+    def test_non_affine_store_detection(self) -> None:
+        y, x = sympy.symbols("y x", integer=True, positive=True)
+        fdiv: Any = FloorDiv(y, 64)
+        mod: Any = ModularIndexing(y, 1, 64)
+        for write, expected in (
+            (MemoryDep("out", 64 * x + 24576 * fdiv + mod, (), ()), True),
+            (MemoryDep("out", 384 * y + x, (), ()), False),
+            (StarDep("out"), False),
+        ):
+            snode = MagicMock(spec=SchedulerNode)
+            snode._body = object()
+            snode.read_writes = SimpleNamespace(writes=[write])
+            snode.get_nodes.return_value = [snode]
+            self.assertEqual(has_non_affine_store(snode), expected)
+
+        snode_none = MagicMock(spec=SchedulerNode)
+        snode_none._body = object()
+        snode_none.read_writes = None
+        snode_none.get_nodes.return_value = [snode_none]
+        self.assertFalse(has_non_affine_store(snode_none))
+
+    def test_plan_ignores_mismatched_view_stride_rank(self) -> None:
+        # A 3-D view backed by a 5-D ComputedBuffer must not forward 5-D strides
+        # into a rank-3 backend matmul_plan.
+        mat1 = MagicMock(spec=ir.TensorBox)
+        mat1.get_size.return_value = (128, 64, 64)
+        mat1.get_dtype.return_value = torch.bfloat16
+        mat1.get_device_or_error.return_value = torch.device("cuda")
+        mat1.get_layout.return_value = SimpleNamespace(
+            stride=(16384, 4096, 1024, 64, 1), offset=0
+        )
+        mat2 = MagicMock(spec=ir.TensorBox)
+        mat2.get_size.return_value = (128, 64, 64)
+        mat2.get_layout.return_value = SimpleNamespace(stride=(4096, 64, 1), offset=0)
+
+        captured: list[dict[str, object]] = []
+        fake_backend = SimpleNamespace(
+            inductor_matmul_plan=lambda facts: (
+                captured.append(facts) or SimpleNamespace()
+            )
+        )
+        with (
+            patch("helion.inductor.choices._backend", return_value=fake_backend),
+            patch("helion.inductor.choices._facts", side_effect=lambda *a, **kw: kw),
+            patch("helion.inductor.choices.storage_offset", return_value=0),
+        ):
+            HelionChoices._plan(mat1, mat2, operands=(0, 1))
+        self.assertNotIn("a_strides", captured[0])
+        self.assertEqual(captured[0]["b_strides"], (4096, 64, 1))
 
 
 if __name__ == "__main__":

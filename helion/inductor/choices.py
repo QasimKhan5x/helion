@@ -789,20 +789,54 @@ def storage_offset(node: IRNode) -> int:
     return offset
 
 
-def is_pad(node: IRNode) -> bool:
-    """Whether operand node is itself a pad not yet computed: a
-    TensorBox(StorageBox(Pointwise)) that reads one buffer through ops.masked, as
-    constant_pad_nd lowers to (e.g. the pad that Inductor's pad_mm adds to align a
-    matmul's dim). A pad behind a view, as the view that folds a padded 3-D
-    activation into a Linear's mm, is not recognized and stays inlined."""
-    if not (isinstance(node, TensorBox) and isinstance(node.data, StorageBox)):
-        return False
-    pointwise = node.data.data
-    return (
-        isinstance(pointwise, Pointwise)
-        and "masked" in pointwise.inner_fn_opcount().used_ops
-        and len(pointwise.get_read_names()) == 1
-    )
+_CUTE_MATMUL_REALIZE_OPS = frozenset(
+    {
+        "masked",
+        "rsqrt",
+        "sqrt",
+        "tanh",
+        "sigmoid",
+        "exp",
+        "log",
+        "erf",
+        "truediv",
+        "div",
+        "pow",
+        "where",
+    }
+)
+
+
+def cute_unrealized_matmul_prologue(node: IRNode) -> StorageBox | None:
+    """Return the StorageBox(Pointwise) to realize before lowering a CuTe native
+    matmul, or None to keep the operand inlined.
+
+    Unwraps TensorBox and BaseView layers (such as a 3-D to 2-D view folding a
+    norm or pad into Linear's mm). Zero-read constants and single-op elementwise
+    adds stay inlined; masked pads, view-wrapped pointwise producers, and
+    multi-op or transcendental prologues are realized so CuTe lowers the matmul
+    as a tensor-core dot instead of inlining them into its SIMT dot."""
+    cur: Any = node
+    wrapped_in_view = False
+    while isinstance(cur, (TensorBox, BaseView)):
+        if isinstance(cur, BaseView):
+            wrapped_in_view = True
+        cur = cur.data
+    if not (isinstance(cur, StorageBox) and isinstance(cur.data, Pointwise)):
+        return None
+    pointwise = cur.data
+    reads = pointwise.get_read_names()
+    if not reads:
+        return None
+    opcount = pointwise.inner_fn_opcount()
+    used_ops = opcount.used_ops
+    if (
+        (wrapped_in_view and opcount.num_ops >= 1)
+        or bool(used_ops & _CUTE_MATMUL_REALIZE_OPS)
+        or (len(reads) >= 2 and opcount.num_ops > 1)
+    ):
+        return cur
+    return None
 
 
 def masked_loads(sn: BaseSchedulerNode) -> int:
@@ -1709,8 +1743,8 @@ class HelionChoices(InductorChoices):
         that Helion does not emit, as in a @ b + torch.tensor(2.0) with the
         scalar on the CPU.
 
-        With the CuTe backend, it also gives a pad operand (is_pad()) a kernel of
-        its own."""
+        With the CuTe backend, it also gives an unrealized prologue
+        (cute_unrealized_matmul_prologue()) a kernel of its own."""
         device = mat1.get_device_or_error()
         if not (device.type == "cuda" and inductor_config.cuda_backend == "helion"):
             return super().use_native_matmul(mat1, mat2)
@@ -1752,8 +1786,8 @@ class HelionChoices(InductorChoices):
             # loads the dot makes anyway: 125 us, against 486 us for both
             # kernels, whose pad reads and writes all of b.
             for operand in (mat1, mat2):
-                if is_pad(operand):
-                    operand.realize()
+                if (storage := cute_unrealized_matmul_prologue(operand)) is not None:
+                    storage.realize()
         return native
 
     @staticmethod
@@ -1781,8 +1815,10 @@ class HelionChoices(InductorChoices):
                 mat = (mat1, mat2)[operand]
                 name = "ab"[operand]
                 strides = tuple(int(stride) for stride in mat.get_layout().stride)
-                sizes[f"{name}_strides"] = strides
-                sizes[f"{name}_offset"] = storage_offset(mat)
+                # Skip strides when a view wraps a higher-rank ComputedBuffer.
+                if len(strides) == sizes["rank"]:
+                    sizes[f"{name}_strides"] = strides
+                    sizes[f"{name}_offset"] = storage_offset(mat)
         facts = _facts(mat1.get_dtype(), mat1.get_device_or_error(), **sizes)
         return backend.inductor_matmul_plan(facts)
 
